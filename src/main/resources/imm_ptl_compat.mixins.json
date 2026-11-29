@@ -15,6 +15,7 @@
     "iris.MixinIrisShadowRenderTargets",
     "iris.MixinIrisSodiumShader",
     "iris.MixinIrisTransformPatcher",
+    "notenoughanimations.MixinNotEnoughAnimationsPlayerTransformer",
     "sodium.IESodiumWorldRenderer",
     "sodium.MixinSodiumDefaultShaderInterface",
     "sodium.MixinSodiumFlawlessFrames",

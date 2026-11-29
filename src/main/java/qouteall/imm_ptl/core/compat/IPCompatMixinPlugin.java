@@ -62,6 +62,10 @@ public class IPCompatMixinPlugin implements IMixinConfigPlugin {
             return sodiumLoaded;
         }
         
+        if (mixinClassName.contains("NotEnoughAnimations")) {
+            return fabricLoader.isModLoaded("notenoughanimations");
+        }
+
         if (mixinClassName.contains("Flywheel")) {
             boolean flywheelLoaded = fabricLoader.isModLoaded("flywheel");
             return flywheelLoaded;
