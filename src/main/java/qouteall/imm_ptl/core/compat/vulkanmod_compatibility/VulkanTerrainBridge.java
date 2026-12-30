@@ -117,6 +117,10 @@ public class VulkanTerrainBridge {
      * already recorded - the corruption that used to force terrain onto the direct path.</p>
      */
     private static final Map<Object, Long> indirectResetFrame = new IdentityHashMap<>();
+
+    // Chunk areas can be replaced on a terrain rebuild even when the dimension stays loaded.
+    // Reuse ownership only within one synchronous upload batch.
+    private static final IdentityHashMap<Object, Context> chunkAreaOwners = new IdentityHashMap<>();
     
     /** Whether the log has already shown a renderer serving more than one pass in a frame. */
     private static boolean indirectReuseReported = false;
@@ -227,6 +231,9 @@ public class VulkanTerrainBridge {
             }
         }
         finally {
+            if (!chunkAreaOwners.isEmpty()) {
+                chunkAreaOwners.clear();
+            }
             restoreBinding(boundRenderer, boundDimension);
         }
     }
@@ -834,12 +841,22 @@ public class VulkanTerrainBridge {
     /** The dimension a finished mesh belongs to, judged by the chunk area it was written into. */
     private static Context findOwnerOf(Object compileResult) {
         Object chunkArea = VulkanModAccess.getCompileResultChunkArea(compileResult);
+        if (chunkArea == null) {
+            return null;
+        }
+        Context cached = chunkAreaOwners.get(chunkArea);
+        if (cached != null) {
+            return cached;
+        }
         int index = VulkanModAccess.getChunkAreaIndex(chunkArea);
-        if (chunkArea == null || index < 0) {
+        if (index < 0) {
             return null;
         }
         for (Context context : contexts.values()) {
             if (VulkanModAccess.getOwnedChunkArea(context.worldRenderer, index) == chunkArea) {
+                if (chunkAreaOwners.size() < 4096) {
+                    chunkAreaOwners.put(chunkArea, context);
+                }
                 return context;
             }
         }

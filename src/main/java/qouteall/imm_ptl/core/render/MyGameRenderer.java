@@ -30,6 +30,7 @@ import qouteall.imm_ptl.core.ClientWorldLoader;
 import qouteall.imm_ptl.core.IPCGlobal;
 import qouteall.imm_ptl.core.IPGlobal;
 import qouteall.imm_ptl.core.block_manipulation.BlockManipulationClient;
+import qouteall.imm_ptl.core.compat.RenderBackendCompat;
 import qouteall.imm_ptl.core.compat.iris_compatibility.IrisInterface;
 import qouteall.imm_ptl.core.compat.vulkanmod_compatibility.VulkanTerrainBridge;
 import qouteall.imm_ptl.core.compat.sodium_compatibility.SodiumInterface;
@@ -47,7 +48,10 @@ import qouteall.imm_ptl.core.render.context_management.RenderStates;
 import qouteall.imm_ptl.core.render.context_management.WorldRenderInfo;
 import qouteall.q_misc_util.my_util.LimitedLogger;
 
-import java.util.Stack;
+import java.util.ArrayDeque;
+import java.util.Deque;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.function.Consumer;
 
 @Environment(EnvType.CLIENT)
@@ -56,11 +60,28 @@ public class MyGameRenderer {
     
     private static final LimitedLogger limitedLogger = new LimitedLogger(10);
     
-//    public static final int MAX_SECONDARY_BUFFER_NUM = 2;
+    // Vulkan portal passes are single-layer in the framebuffer renderer. Limiting the secondary
+    // builder pool prevents deeply nested views from retaining one large RenderBuffers pack per
+    // layer. The fallback below flushes the current batch before drawing the uncommon extra pass.
+    private static final int MAX_SECONDARY_BUFFER_NUM = 2;
     
     // portal rendering and outer world rendering uses different buffer builder storages
-    private static Stack<RenderBuffers> secondaryRenderBuffers = new Stack<>();
+    private static final Deque<RenderBuffers> secondaryRenderBuffers = new ArrayDeque<>();
     private static int usingRenderBuffersObjectNum = 0;
+
+    // Sodium creates a SortedRenderLists context for every portal pass. Reusing one context per
+    // dimension avoids allocating and initializing a new list container whenever a portal opens.
+    private static final Map<ResourceKey<Level>, SodiumContextEntry> sodiumContexts = new HashMap<>();
+
+    private static final class SodiumContextEntry {
+        final int renderDistance;
+        final Object context;
+
+        SodiumContextEntry(int renderDistance, Object context) {
+            this.renderDistance = renderDistance;
+            this.context = context;
+        }
+    }
     
     // the vanilla visibility sections discovery code is multithreaded
     // when the player teleports through a portal, on the first frame it will not work normally
@@ -70,16 +91,21 @@ public class MyGameRenderer {
     public static boolean enablePortalCaveCulling = true;
     
     public static void init() {
+        ClientWorldLoader.CLIENT_DIMENSION_DYNAMIC_REMOVE_EVENT.register(sodiumContexts::remove);
         IPCGlobal.CLIENT_CLEANUP_EVENT.register(() -> {
             secondaryRenderBuffers.clear();
+            usingRenderBuffersObjectNum = 0;
+            sodiumContexts.clear();
         });
     }
     
     @Nullable
     private static RenderBuffers acquireRenderBuffersObject() {
-//        if (usingRenderBuffersObjectNum >= MAX_SECONDARY_BUFFER_NUM) {
-//            return null;
-//        }
+        if (RenderBackendCompat.IS_NON_GL_RENDERER
+            && usingRenderBuffersObjectNum >= MAX_SECONDARY_BUFFER_NUM
+        ) {
+            return null;
+        }
         usingRenderBuffersObjectNum++;
         
         if (secondaryRenderBuffers.isEmpty()) {
@@ -93,6 +119,26 @@ public class MyGameRenderer {
     private static void returnRenderBuffersObject(RenderBuffers renderBuffers) {
         usingRenderBuffersObjectNum--;
         secondaryRenderBuffers.push(renderBuffers);
+    }
+
+    private static Object getSodiumContext(ResourceKey<Level> dimension, int renderDistance) {
+        if (!SodiumInterface.invoker.isSodiumPresent()) {
+            return null;
+        }
+        // A nested pass may visit this same dimension while its context holds the
+        // outer renderer's lists and render distance. Never swap those out twice.
+        if (WorldRenderInfo.getRenderingLayer() > 1) {
+            return SodiumInterface.invoker.createNewContext(renderDistance);
+        }
+        SodiumContextEntry entry = sodiumContexts.get(dimension);
+        if (entry == null || entry.renderDistance != renderDistance) {
+            entry = new SodiumContextEntry(
+                renderDistance,
+                SodiumInterface.invoker.createNewContext(renderDistance)
+            );
+            sodiumContexts.put(dimension, entry);
+        }
+        return entry.context;
     }
     
     public static void renderWorldNew(
@@ -216,7 +262,7 @@ public class MyGameRenderer {
             }
         }
         
-        Object newSodiumContext = SodiumInterface.invoker.createNewContext(renderDistance);
+        Object newSodiumContext = getSodiumContext(newDimension, renderDistance);
         SodiumInterface.invoker.switchContextWithCurrentWorldRenderer(newSodiumContext);
         
         ((IEWorldRenderer) worldRenderer).portal_setTransparencyShader(null);

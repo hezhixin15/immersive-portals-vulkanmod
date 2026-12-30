@@ -77,42 +77,48 @@ public class RendererUsingFrameBuffer extends PortalRenderer {
             
             RenderTarget oldFrameBuffer = client.getMainRenderTarget();
             
-            ((IEMinecraftClient) client).ip_setFrameBuffer(plan.target);
-            plan.target.bindWrite(true);
-            
-            float[] previousClearColor = RenderBackendCompat.getClearColor();
-            GlStateManager._clearColor(1, 0, 1, 1);
-            GlStateManager._clearDepth(1);
-            GlStateManager._clear(
-                GL11.GL_COLOR_BUFFER_BIT | GL11.GL_DEPTH_BUFFER_BIT,
-                Minecraft.ON_OSX
-            );
-            if (previousClearColor != null) {
-                // magenta is only wanted in this attachment. VulkanMod reads the same process-wide clear
-                // colour when it begins the swapchain pass, so leaving it set tints the next frame and
-                // shows up as magenta specks wherever the portal area blends over what was there before
-                GlStateManager._clearColor(
-                    previousClearColor[0], previousClearColor[1],
-                    previousClearColor[2], previousClearColor[3]
+            try {
+                ((IEMinecraftClient) client).ip_setFrameBuffer(plan.target);
+                plan.target.bindWrite(true);
+
+                float[] previousClearColor = RenderBackendCompat.getClearColor();
+                GlStateManager._clearColor(1, 0, 1, 1);
+                GlStateManager._clearDepth(1);
+                GlStateManager._clear(
+                    GL11.GL_COLOR_BUFFER_BIT | GL11.GL_DEPTH_BUFFER_BIT,
+                    Minecraft.ON_OSX
                 );
+                if (previousClearColor != null) {
+                    // magenta is only wanted in this attachment. VulkanMod reads the same process-wide clear
+                    // colour when it begins the swapchain pass, so leaving it set tints the next frame and
+                    // shows up as magenta specks wherever the portal area blends over what was there before
+                    GlStateManager._clearColor(
+                        previousClearColor[0], previousClearColor[1],
+                        previousClearColor[2], previousClearColor[3]
+                    );
+                }
+                if (RenderBackendCompat.supportsStencil()) {
+                    GL11.glDisable(GL11.GL_STENCIL_TEST);
+                }
+
+                renderPortalContent(portal);
             }
-            if (RenderBackendCompat.supportsStencil()) {
-                GL11.glDisable(GL11.GL_STENCIL_TEST);
+            finally {
+                ((IEMinecraftClient) client).ip_setFrameBuffer(oldFrameBuffer);
+                PortalRendering.popPortalLayer();
+                oldFrameBuffer.bindWrite(true);
             }
-            
-            renderPortalContent(portal);
-            
-            ((IEMinecraftClient) client).ip_setFrameBuffer(oldFrameBuffer);
-            oldFrameBuffer.bindWrite(true);
-            
-            PortalRendering.popPortalLayer();
-            
+
             portalRenderCache.markRendered(plan);
         }
         
         CHelper.enableDepthClamp();
-        renderSecondBufferIntoMainBuffer(portal, modelView, plan.target);
-        CHelper.disableDepthClamp();
+        try {
+            renderSecondBufferIntoMainBuffer(portal, modelView, plan.target);
+        }
+        finally {
+            CHelper.disableDepthClamp();
+        }
         
         MyRenderHelper.debugFramebufferDepth();
     }
@@ -170,8 +176,15 @@ public class RendererUsingFrameBuffer extends PortalRenderer {
         
         List<Portal> portalsToRender = getPortalsToRender(modelView);
         
-        for (PortalRenderCache.Plan plan : portalRenderCache.plan(portalsToRender, modelView)) {
-            doRenderPortal(plan.portal, modelView, plan);
+        try {
+            List<PortalRenderCache.Plan> plans = portalRenderCache.plan(portalsToRender, modelView);
+            for (int i = 0; i < plans.size(); i++) {
+                PortalRenderCache.Plan plan = plans.get(i);
+                doRenderPortal(plan.portal, modelView, plan);
+            }
+        }
+        finally {
+            portalRenderCache.releasePlans();
         }
     }
 }

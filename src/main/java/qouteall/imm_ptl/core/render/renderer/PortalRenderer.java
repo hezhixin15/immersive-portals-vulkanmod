@@ -37,10 +37,8 @@ import qouteall.imm_ptl.core.render.context_management.RenderStates;
 import qouteall.imm_ptl.core.render.context_management.WorldRenderInfo;
 import qouteall.q_misc_util.Helper;
 
-import java.util.Comparator;
 import java.util.List;
 import java.util.function.Predicate;
-import java.util.function.Supplier;
 
 public abstract class PortalRenderer {
     
@@ -87,45 +85,59 @@ public abstract class PortalRenderer {
     public abstract boolean replaceFrameBufferClearing();
     
     protected List<Portal> getPortalsToRender(Matrix4f modelView) {
-        Supplier<Frustum> frustumSupplier = Helper.cached(() -> {
-            Frustum frustum = new Frustum(
+        ClientLevel world = client.level;
+        assert world != null;
+        ObjectArrayList<Portal> renderables = new ObjectArrayList<>();
+        renderables.addAll(GlobalPortalStorage.getGlobalPortals(world));
+        for (var entity : world.entitiesForRendering()) {
+            if (entity instanceof Portal portal) renderables.add(portal);
+        }
+        if (renderables.isEmpty()) return renderables;
+
+        Frustum frustum = null;
+        if (IPCGlobal.earlyFrustumCullingPortal) {
+            frustum = new Frustum(
                 modelView,
                 RenderSystem.getProjectionMatrix()
             );
             
-            Vec3 cameraPos = client.gameRenderer.getMainCamera().getPosition();
-            frustum.prepare(cameraPos.x, cameraPos.y, cameraPos.z);
-            
-            return frustum;
-        });
-        
-        ObjectArrayList<Portal> renderables = new ObjectArrayList<>();
-        
-        ClientLevel world = client.level;
-        assert world != null;
-        List<Portal> globalPortals = GlobalPortalStorage.getGlobalPortals(world);
-        for (Portal globalPortal : globalPortals) {
-            if (!shouldSkipRenderingPortal(globalPortal, frustumSupplier)) {
-                renderables.add(globalPortal);
+            Vec3 frustumCameraPos = client.gameRenderer.getMainCamera().getPosition();
+            frustum.prepare(frustumCameraPos.x, frustumCameraPos.y, frustumCameraPos.z);
+        }
+
+        Vec3 cameraPos = TransformationManager.getIsometricAdjustedCameraPos();
+        boolean renderingPortal = PortalRendering.isRendering();
+        Portal outerPortal = renderingPortal ? PortalRendering.getRenderingPortal() : null;
+        double renderRange = getRenderRange();
+        Predicate<Portal> renderingPredicate = PORTAL_RENDERING_PREDICATE.invoker();
+        int kept = 0;
+        for (int i = 0; i < renderables.size(); i++) {
+            Portal portal = renderables.get(i);
+            if (!shouldSkipRenderingPortal(portal, frustum, cameraPos, renderingPortal,
+                outerPortal, renderRange, renderingPredicate)) {
+                renderables.set(kept++, portal);
             }
         }
-        
-        world.entitiesForRendering().forEach(e -> {
-            if (e instanceof Portal portal) {
-                if (!shouldSkipRenderingPortal(portal, frustumSupplier)) {
-                    renderables.add(portal);
-                }
-            }
-        });
-        
-        Vec3 cameraPos = CHelper.getCurrentCameraPos();
-        renderables.sort(Comparator.comparingDouble(
-            e -> e.getDistanceToNearestPointInPortal(cameraPos)
+        if (kept < renderables.size()) renderables.removeElements(kept, renderables.size());
+        if (kept < 2) return renderables;
+
+        Vec3 sortCameraPos = CHelper.getCurrentCameraPos();
+        renderables.sort((a, b) -> Double.compare(
+            a.getDistanceToNearestPointInPortal(sortCameraPos),
+            b.getDistanceToNearestPointInPortal(sortCameraPos)
         ));
         return renderables;
     }
     
-    private static boolean shouldSkipRenderingPortal(Portal portal, Supplier<Frustum> frustumSupplier) {
+    private static boolean shouldSkipRenderingPortal(
+        Portal portal,
+        Frustum frustum,
+        Vec3 cameraPos,
+        boolean renderingPortal,
+        Portal outerPortal,
+        double renderRange,
+        Predicate<Portal> renderingPredicate
+    ) {
         if (!portal.isPortalValid()) {
             return true;
         }
@@ -139,29 +151,24 @@ public abstract class PortalRenderer {
             return true;
         }
         
-        Vec3 cameraPos = TransformationManager.getIsometricAdjustedCameraPos();
-        
         if (!portal.isRoughlyVisibleTo(cameraPos)) {
             return true;
         }
         
-        if (PortalRendering.isRendering()) {
-            Portal outerPortal = PortalRendering.getRenderingPortal();
-            
+        if (renderingPortal) {
             if (outerPortal.cannotRenderInMe(portal)) {
                 return true;
             }
         }
         
         double distance = portal.getDistanceToNearestPointInPortal(cameraPos);
-        if (distance > getRenderRange()) {
+        if (distance > renderRange) {
             return true;
         }
         
-        if (IPCGlobal.earlyFrustumCullingPortal) {
+        if (frustum != null) {
             // frustum culling does not work when portal is very close
             if (distance > 0.1) {
-                Frustum frustum = frustumSupplier.get();
                 if (!frustum.isVisible(portal.getThinBoundingBox())) {
                     return true;
                 }
@@ -172,8 +179,7 @@ public abstract class PortalRenderer {
             return true;
         }
         
-        boolean predicateTest = PORTAL_RENDERING_PREDICATE.invoker().test(portal);
-        if (!predicateTest) {
+        if (!renderingPredicate.test(portal)) {
             return true;
         }
         

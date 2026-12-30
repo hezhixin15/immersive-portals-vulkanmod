@@ -8,7 +8,6 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4f;
-import org.joml.Vector4f;
 import qouteall.imm_ptl.core.CHelper;
 import qouteall.imm_ptl.core.compat.RenderBackendCompat;
 import qouteall.imm_ptl.core.portal.Mirror;
@@ -19,10 +18,7 @@ import qouteall.q_misc_util.Helper;
 
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.Comparator;
 import java.util.List;
-import java.util.Objects;
 
 /**
  * One off-screen image per portal, so a frame can render a few portals live and paste the rest
@@ -32,18 +28,22 @@ import java.util.Objects;
 public class PortalRenderCache {
     
     /**
-     * How many portals may run a full destination-world pass in one frame.
+     * Soft budget for normal refreshes. Invalid images must always be rendered.
      */
     public static final int LIVE_BUDGET = 2;
     
-    private static final int MAX_SLOTS = 4;
+    private static final int MAX_SLOTS = PortalProjection.MAX_PORTALS;
+
+    /*
+     * A portal image is sampled only inside the portal opening.  Allocating every cache slot at
+     * the window resolution made four 1080p slots consume roughly the same colour/depth memory as
+     * four extra frames. Secondary slots can use smaller targets for small openings.
+     * Slot zero always stays at full resolution for the shared rendering path.
+     */
+    private static final int TARGET_ALIGNMENT = 8;
     
-    private static final long MAX_AGE_NANOS = 250_000_000L;
-    
-    // staggers the refresh deadline per slot so that a group of portals rendered together does not
-    // all become stale in the same frame
-    private static final long AGE_STAGGER_NANOS = 40_000_000L;
-    
+    private static final long MAX_AGE_NANOS = 100_000_000L;
+
     private static final int STATS_SAMPLES = 200;
     
     // cross-portal view and GUI portal view render a world that is not the one this cache belongs
@@ -59,15 +59,17 @@ public class PortalRenderCache {
     }
     
     public static final class Plan {
-        public final Portal portal;
-        public final RenderTarget target;
-        public final boolean live;
+        public Portal portal;
+        public RenderTarget target;
+        public boolean live;
         
-        private final Slot slot;
-        private final int stateHash;
-        private final boolean customView;
+        private Slot slot;
+        private int stateHash;
+        private boolean customView;
         
-        private Plan(
+        private Plan() {}
+
+        private void set(
             Portal portal, RenderTarget target, boolean live,
             Slot slot, int stateHash, boolean customView
         ) {
@@ -87,7 +89,9 @@ public class PortalRenderCache {
         int stateHash;
         boolean hasImage;
         long lastLiveNanos;
+        long lastView;
         int lastSeenFrame;
+        final PortalTargetScale target = new PortalTargetScale();
         
         Slot(int index) {
             this.index = index;
@@ -99,7 +103,6 @@ public class PortalRenderCache {
     private int preparedWidth;
     private int preparedHeight;
     private int frameSerial;
-    private int lastVisibleCount;
     private boolean enabled;
     
     private int statsSamples;
@@ -107,10 +110,31 @@ public class PortalRenderCache {
     private long statsSkipped;
     private long statsLive;
     private long statsCached;
+
+    // The cached path is bounded. Overflow views use the shared full-size target.
+    private final float[] areaScratch = new float[MAX_SLOTS];
+    private final Slot[] assignedScratch = new Slot[MAX_SLOTS];
+    private final boolean[] takenScratch = new boolean[MAX_SLOTS];
+    private final int[] byAreaScratch = new int[MAX_SLOTS];
+    private final boolean[] liveScratch = new boolean[MAX_SLOTS];
+    private final int[] hashScratch = new int[MAX_SLOTS];
+    private final Matrix4f mvpScratch = new Matrix4f();
+    private final Matrix4f lastMvp = new Matrix4f();
+    private Vec3 lastCamera;
+    private long viewSerial;
+    private final PortalProjection projection = new PortalProjection();
+    private final long[] ageScratch = new long[MAX_SLOTS];
+    private final double[] boundsScratch = new double[MAX_SLOTS * 6];
+    private final ArrayList<Plan> planScratch = new ArrayList<>(MAX_SLOTS);
+    private final ArrayList<Plan> planOutput = new ArrayList<>(MAX_SLOTS);
     
     public PortalRenderCache() {
+        if (RenderBackendCompat.IS_NON_GL_RENDERER && !org.joml.Options.USE_MATH_FMA) {
+            RustPortalMath.preload();
+        }
         for (int i = 0; i < MAX_SLOTS; i++) {
             slots[i] = new Slot(i);
+            planScratch.add(new Plan());
         }
     }
     
@@ -127,14 +151,12 @@ public class PortalRenderCache {
         enabled = RenderBackendCompat.IS_NON_GL_RENDERER;
         
         RenderTarget mainFrameBuffer = Minecraft.getInstance().getMainRenderTarget();
-        if (mainFrameBuffer == null) {
+        if (mainFrameBuffer == null || mainFrameBuffer.viewWidth <= 0 || mainFrameBuffer.viewHeight <= 0) {
+            preparedWidth = preparedHeight = 0;
             return;
         }
         int width = mainFrameBuffer.viewWidth;
         int height = mainFrameBuffer.viewHeight;
-        if (width <= 0 || height <= 0) {
-            return;
-        }
         
         if (width != preparedWidth || height != preparedHeight) {
             boolean resized = preparedWidth > 0;
@@ -143,28 +165,38 @@ public class PortalRenderCache {
             for (Slot slot : slots) {
                 slot.hasImage = false;
                 slot.stateHash = 0;
+                slot.target.cancelShrink();
             }
             Helper.log("[IP-VK-CACHE] portal targets "
                 + (resized ? "resized to " : "sized ") + width + "x" + height);
         }
         
-        int desired = enabled ? Math.min(MAX_SLOTS, Math.max(1, lastVisibleCount)) : 1;
-        if (desired > slotCount) {
-            slotCount = desired;
-            Helper.log("[IP-VK-CACHE] slot pool grown to " + slotCount);
+        // Allocation changes the bound framebuffer. Apply last frame's size requests here,
+        // before drawing any world geometry. Slot zero also serves custom and overflow views.
+        boolean changed = false;
+        try {
+            for (int i = 0; i < slotCount; i++) {
+                Slot slot = slots[i];
+                float scale = i == 0 ? 1.0f : slot.target.scale();
+                int w = alignTargetSize(Math.round(width * scale), width);
+                int h = alignTargetSize(Math.round(height * scale), height);
+                RenderTarget target = slot.framebuffer.fb;
+                if (target == null || target.viewWidth != w || target.viewHeight != h) {
+                    slot.hasImage = false;
+                    changed = true;
+                    slot.framebuffer.prepare(w, h);
+                }
+            }
         }
-        
-        for (int i = 0; i < slotCount; i++) {
-            slots[i].framebuffer.prepare(width, height);
+        finally {
+            if (changed) {
+                mainFrameBuffer.bindWrite(true);
+            }
         }
-        
-        // target creation and resizing leave another framebuffer bound
-        mainFrameBuffer.bindWrite(true);
     }
     
     public List<Plan> plan(List<Portal> portals, Matrix4f modelView) {
-        if (portals.isEmpty()) {
-            lastVisibleCount = 0;
+        if (portals.isEmpty() || preparedWidth <= 0 || preparedHeight <= 0) {
             return List.of();
         }
         
@@ -186,34 +218,41 @@ public class PortalRenderCache {
             : portals;
         int skipped = portals.size() - renderPortals.size();
         int visible = renderPortals.size();
-        // the pool stays sized for every portal IP wants to draw, so a portal that comes out from
-        // behind its occluder does not cost a fallback frame
-        lastVisibleCount = portals.size();
-        
-        if (visible > slotCount) {
+        if (visible == 0) {
+            return List.of();
+        }
+        if (visible == 1) {
+            // A single opening always renders live. It might previously have used a small slot.
+            invalidateSlot(slots[0]);
+            return planAllLive(renderPortals, slots[0], skipped);
+        }
+        if (visible > MAX_SLOTS) {
             // the pool cannot hold every portal, so there is no image to paste: play safe and use
             // the pre-cache single-target path for this frame
             invalidateSlot(slots[0]);
             return planAllLive(renderPortals, slots[0], skipped);
         }
         
-        RenderTarget mainFrameBuffer = Minecraft.getInstance().getMainRenderTarget();
-        int width = preparedWidth > 0 ? preparedWidth
-            : (mainFrameBuffer != null ? mainFrameBuffer.viewWidth : 1);
-        int height = preparedHeight > 0 ? preparedHeight
-            : (mainFrameBuffer != null ? mainFrameBuffer.viewHeight : 1);
+        slotCount = Math.max(slotCount, visible);
+        int width = preparedWidth;
+        int height = preparedHeight;
         
-        Matrix4f mvp = new Matrix4f(RenderSystem.getProjectionMatrix()).mul(modelView);
+        Matrix4f mvp = mvpScratch.set(RenderSystem.getProjectionMatrix()).mul(modelView);
+        if (!cameraPos.equals(lastCamera) || !mvp.equals(lastMvp)) {
+            lastCamera = cameraPos;
+            lastMvp.set(mvp);
+            viewSerial++;
+        }
+        computeScreenAreas(renderPortals, mvp, width, height, cameraPos, visible);
         
-        float[] areas = new float[visible];
-        for (int i = 0; i < visible; i++) {
-            areas[i] = computeScreenArea(renderPortals.get(i), mvp, width, height, cameraPos);
+        Slot[] assigned = assignedScratch;
+        boolean[] taken = takenScratch;
+        for (int i = 0; i < slotCount; i++) {
+            taken[i] = false;
         }
         
-        Slot[] assigned = new Slot[visible];
-        boolean[] taken = new boolean[slotCount];
-        
         for (int i = 0; i < visible; i++) {
+            assigned[i] = null;
             Portal portal = renderPortals.get(i);
             for (int s = 0; s < slotCount; s++) {
                 if (taken[s]) {
@@ -222,19 +261,19 @@ public class PortalRenderCache {
                 if (slotPortal(slots[s]) == portal) {
                     assigned[i] = slots[s];
                     taken[s] = true;
-                    slots[s].lastSeenFrame = frameSerial;
                     break;
                 }
             }
         }
         
-        Integer[] byArea = new Integer[visible];
+        int[] byArea = byAreaScratch;
         for (int i = 0; i < visible; i++) {
             byArea[i] = i;
         }
-        Arrays.sort(byArea, Comparator.comparingDouble((Integer i) -> -areas[i]));
+        sortByAreaDescending(byArea, visible, areaScratch);
         
-        for (int index : byArea) {
+        for (int rank = 0; rank < visible; rank++) {
+            int index = byArea[rank];
             if (assigned[index] != null) {
                 continue;
             }
@@ -249,46 +288,54 @@ public class PortalRenderCache {
             slot.portalRef = new WeakReference<>(renderPortals.get(index));
             slot.hasImage = false;
             slot.stateHash = 0;
+            slot.target.cancelShrink();
             slot.lastSeenFrame = frameSerial;
         }
         
         long now = System.nanoTime();
         long fullScreenArea = (long) width * height;
-        boolean[] live = new boolean[visible];
-        int[] hashes = new int[visible];
-        int liveCount = 0;
+        boolean[] live = liveScratch;
+        int[] hashes = hashScratch;
+        boolean needsTarget = false;
         
         for (int i = 0; i < visible; i++) {
             Slot slot = assigned[i];
+            float fraction = areaScratch[i] / fullScreenArea;
+            if (slot.index != 0) {
+                slot.target.request(fraction, now, slot.framebuffer.fb != null);
+            }
+            needsTarget |= slot.framebuffer.fb == null;
             hashes[i] = computeStateHash(renderPortals.get(i));
-            long maxAge = MAX_AGE_NANOS + slot.index * AGE_STAGGER_NANOS;
-            boolean stale = now - slot.lastLiveNanos > maxAge;
-            if (!slot.hasImage || slot.stateHash != hashes[i] || stale
-                || areas[i] > fullScreenArea * 0.5f
-            ) {
-                live[i] = true;
-                liveCount++;
-            }
+            long age = now - slot.lastLiveNanos;
+            // Never reuse an image from before an interruption, e.g. single-portal mode.
+            live[i] = !slot.hasImage || slot.stateHash != hashes[i] || age >= MAX_AGE_NANOS
+                || slot.lastSeenFrame != frameSerial - 1 || areaScratch[i] >= fullScreenArea * 0.5f;
+            slot.lastSeenFrame = frameSerial;
+            ageScratch[i] = PortalRefresh.priority(
+                age, slot.lastView != viewSerial, fraction
+            );
+        }
+
+        if (needsTarget) {
+            // A newly visible portal needs a slot. Draw it immediately using the full-size
+            // shared target until prepare() can allocate the additional attachments.
+            invalidateSlot(slots[0]);
+            return planAllLive(renderPortals, slots[0], skipped);
         }
         
-        // the remaining budget goes to the portals that cover the most screen
-        for (int index : byArea) {
-            if (liveCount >= LIVE_BUDGET) {
-                break;
-            }
-            if (!live[index]) {
-                live[index] = true;
-                liveCount++;
-            }
-        }
-        
-        List<Plan> plans = new ArrayList<>(visible);
+        int liveCount = PortalRefresh.select(live, ageScratch, visible, byArea[0], LIVE_BUDGET);
+
+        // Do not retain a strong reference to a portal (and its world) between frames.
+        List<Plan> plans = planOutput;
+        plans.clear();
         int cachedCount = 0;
         for (int i = 0; i < visible; i++) {
-            plans.add(new Plan(
+            Plan plan = getPlanScratch(i);
+            plan.set(
                 renderPortals.get(i), assigned[i].framebuffer.fb, live[i],
                 assigned[i], hashes[i], false
-            ));
+            );
+            plans.add(plan);
             if (!live[i]) {
                 cachedCount++;
             }
@@ -299,13 +346,15 @@ public class PortalRenderCache {
     }
     
     private List<Plan> planAllLive(List<Portal> portals, Slot slot, int skipped) {
-        ensureSlotTarget(slot);
         if (slot.framebuffer.fb == null) {
             return List.of();
         }
-        List<Plan> plans = new ArrayList<>(portals.size());
+        List<Plan> plans = planOutput;
+        plans.clear();
         for (Portal portal : portals) {
-            plans.add(new Plan(portal, slot.framebuffer.fb, true, null, 0, false));
+            Plan plan = getPlanScratch(plans.size());
+            plan.set(portal, slot.framebuffer.fb, true, null, 0, false);
+            plans.add(plan);
         }
         recordStats(portals.size() + skipped, skipped, portals.size(), 0);
         return plans;
@@ -313,17 +362,30 @@ public class PortalRenderCache {
     
     private List<Plan> planCustomView(List<Portal> portals) {
         Slot slot = slots[0];
-        ensureSlotTarget(slot);
         if (slot.framebuffer.fb == null) {
             return List.of();
         }
         // the custom view overwrites this texture, so its portal image is gone
         invalidateSlot(slot);
-        List<Plan> plans = new ArrayList<>(portals.size());
+        List<Plan> plans = planOutput;
+        plans.clear();
         for (Portal portal : portals) {
-            plans.add(new Plan(portal, slot.framebuffer.fb, true, null, 0, true));
+            Plan plan = getPlanScratch(plans.size());
+            plan.set(portal, slot.framebuffer.fb, true, null, 0, true);
+            plans.add(plan);
         }
         return plans;
+    }
+
+    private Plan getPlanScratch(int index) {
+        return index < MAX_SLOTS ? planScratch.get(index) : new Plan();
+    }
+
+    void releasePlans() {
+        for (int i = 0; i < planOutput.size(); i++) {
+            planOutput.get(i).set(null, null, false, null, 0, false);
+        }
+        planOutput.clear();
     }
     
     public void markRendered(Plan plan) {
@@ -333,18 +395,8 @@ public class PortalRenderCache {
         plan.slot.hasImage = true;
         plan.slot.stateHash = plan.stateHash;
         plan.slot.lastLiveNanos = System.nanoTime();
+        plan.slot.lastView = viewSerial;
         plan.slot.lastSeenFrame = frameSerial;
-    }
-    
-    private void ensureSlotTarget(Slot slot) {
-        if (slot.framebuffer.fb != null) {
-            return;
-        }
-        RenderTarget mainFrameBuffer = Minecraft.getInstance().getMainRenderTarget();
-        if (mainFrameBuffer == null) {
-            return;
-        }
-        slot.framebuffer.prepare(mainFrameBuffer.viewWidth, mainFrameBuffer.viewHeight);
     }
     
     private static Portal slotPortal(Slot slot) {
@@ -393,66 +445,63 @@ public class PortalRenderCache {
     }
     
     private static int computeStateHash(Portal portal) {
-        return Objects.hash(
-            portal.getDestDim(),
-            portal.getOriginPos(),
-            portal.getDestPos(),
-            portal.getScale(),
-            portal.getWidth(),
-            portal.getHeight(),
-            portal.getRotation(),
-            portal.getOrientationRotation(),
-            portal.isFuseView(),
-            portal instanceof Mirror
-        );
+        int hash = 1;
+        hash = 31 * hash + hashObject(portal.getDestDim());
+        hash = 31 * hash + hashObject(portal.getOriginPos());
+        hash = 31 * hash + hashObject(portal.getDestPos());
+        hash = 31 * hash + Double.hashCode(portal.getScale());
+        hash = 31 * hash + Double.hashCode(portal.getWidth());
+        hash = 31 * hash + Double.hashCode(portal.getHeight());
+        hash = 31 * hash + hashObject(portal.getRotation());
+        // getOrientationRotation() reconstructs a DQuaternion on every call. The two axis vectors
+        // are the authoritative orientation state and are already stored by the portal.
+        hash = 31 * hash + hashObject(portal.getAxisW());
+        hash = 31 * hash + hashObject(portal.getAxisH());
+        hash = 31 * hash + (portal.isFuseView() ? 1 : 0);
+        return 31 * hash + (portal instanceof Mirror ? 1 : 0);
     }
-    
-    private static float computeScreenArea(
-        Portal portal, Matrix4f mvp, int width, int height, Vec3 cameraPos
-    ) {
-        AABB box = portal.getThinBoundingBox();
-        float minX = Float.MAX_VALUE;
-        float minY = Float.MAX_VALUE;
-        float maxX = -Float.MAX_VALUE;
-        float maxY = -Float.MAX_VALUE;
-        
-        for (int corner = 0; corner < 8; corner++) {
-            double x = (corner & 1) == 0 ? box.minX : box.maxX;
-            double y = (corner & 2) == 0 ? box.minY : box.maxY;
-            double z = (corner & 4) == 0 ? box.minZ : box.maxZ;
-            
-            Vector4f point = new Vector4f(
-                (float) (x - cameraPos.x),
-                (float) (y - cameraPos.y),
-                (float) (z - cameraPos.z),
-                1.0f
-            );
-            mvp.transform(point);
-            
-            if (point.w <= 1.0e-4f) {
-                // behind the near plane: the portal can cover any part of the screen
-                return (float) width * height;
+
+    private static int hashObject(Object value) {
+        return value == null ? 0 : value.hashCode();
+    }
+
+    private static void sortByAreaDescending(int[] indices, int length, float[] areas) {
+        // At most four entries are sorted. Insertion sort avoids Integer[] boxing and a comparator
+        // allocation on the hot path.
+        for (int i = 1; i < length; i++) {
+            int value = indices[i];
+            float valueArea = areas[value];
+            int j = i - 1;
+            while (j >= 0 && areas[indices[j]] < valueArea) {
+                indices[j + 1] = indices[j];
+                j--;
             }
-            
-            float screenX = (point.x / point.w * 0.5f + 0.5f) * width;
-            float screenY = (point.y / point.w * 0.5f + 0.5f) * height;
-            minX = Math.min(minX, screenX);
-            minY = Math.min(minY, screenY);
-            maxX = Math.max(maxX, screenX);
-            maxY = Math.max(maxY, screenY);
+            indices[j + 1] = value;
         }
-        
-        minX = Math.max(minX, 0);
-        minY = Math.max(minY, 0);
-        maxX = Math.min(maxX, width);
-        maxY = Math.min(maxY, height);
-        
-        if (maxX <= minX || maxY <= minY) {
-            return 0;
-        }
-        return (maxX - minX) * (maxY - minY);
     }
-    
+
+    private static int alignTargetSize(int value, int maximum) {
+        int aligned = (value + TARGET_ALIGNMENT - 1) / TARGET_ALIGNMENT * TARGET_ALIGNMENT;
+        return Math.min(maximum, Math.max(TARGET_ALIGNMENT, aligned));
+    }
+
+    private void computeScreenAreas(
+        List<Portal> portals, Matrix4f mvp, int width, int height, Vec3 cameraPos, int count
+    ) {
+        for (int i = 0; i < count; i++) {
+            AABB box = portals.get(i).getThinBoundingBox();
+            int offset = i * 6;
+            boundsScratch[offset] = box.minX;
+            boundsScratch[offset + 1] = box.minY;
+            boundsScratch[offset + 2] = box.minZ;
+            boundsScratch[offset + 3] = box.maxX;
+            boundsScratch[offset + 4] = box.maxY;
+            boundsScratch[offset + 5] = box.maxZ;
+        }
+        projection.compute(mvp, boundsScratch, count, cameraPos.x, cameraPos.y, cameraPos.z,
+            width, height, areaScratch);
+    }
+
     private void recordStats(int requested, int skipped, int live, int cached) {
         if (!enabled) {
             return;

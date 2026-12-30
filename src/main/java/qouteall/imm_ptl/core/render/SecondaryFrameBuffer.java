@@ -1,3 +1,4 @@
+// Modified for the unofficial VulkanMod fork of Immersive Portals (see NOTICE).
 package qouteall.imm_ptl.core.render;
 
 import com.mojang.blaze3d.pipeline.RenderTarget;
@@ -5,7 +6,7 @@ import com.mojang.blaze3d.pipeline.TextureTarget;
 import net.minecraft.client.Minecraft;
 import qouteall.q_misc_util.Helper;
 
-//it will always be the same size as the main frame buffer
+// Defaults to the main framebuffer size. Portal image slots can request a smaller target.
 public class SecondaryFrameBuffer {
     public TextureTarget fb;
     

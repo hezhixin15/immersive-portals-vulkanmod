@@ -49,10 +49,15 @@ Sodium / Iris / OptiFine are **not** supported and must not be installed alongsi
   view instead of being skipped.
 - **Indirect draw support** — draw parameters are appended per portal pass instead of being
   forced onto the direct path.
-- **Per-portal image cache** — each visible portal owns an off-screen target. At most two
-  portals run a full world render per frame; the rest composite their previous image
-  (refreshed after 250 ms + 40 ms per slot, on portal state change, or when the portal covers
-  more than half the screen).
+- **Per-portal image cache** — a single portal renders live at full size. With two to four
+  visible portals the largest updates every frame. Small secondary views covering up to 12.5%
+  of the screen target 60 Hz when stationary. Moving views prioritize the oldest image.
+  New, changed or invalid views and images aged 100 ms can exceed the two-pass budget.
+  More than four portals use the shared full-size target and all render live.
+- **Optional native projection** — the bundled Windows x64 Rust 1.101.0 kernel handles
+  batches of three or four portals. JOML handles two portals, FMA and fallback.
+  Use `-Dimm_ptl.disableRust=true` to disable native loading. To rebuild the DLL and digest,
+  run `native/build-portal-math.ps1` with JDK 21, VS 2022 x64 and Rust stable MSVC 1.101.0.
 - **Occlusion culling** — on Vulkan there are no occlusion queries, so a portal that is
   completely hidden behind a nearer portal's opening is skipped instead of costing a full
   world render. Only the conservative case is culled; anything partially visible is still
@@ -60,12 +65,13 @@ Sodium / Iris / OptiFine are **not** supported and must not be installed alongsi
 - **In-portal water / translucent fix** — VulkanMod encodes the Y flip in the sign of the
   viewport height; portal passes now re-assert the viewport instead of inheriting an
   unflipped one.
-- The OpenGL path is untouched. If you play without VulkanMod, use the upstream jar.
+- The cache scheduler and native projection are VulkanMod-only. If you play without VulkanMod, use the upstream jar.
 
 ## Known limitations
 
 - Only VulkanMod 0.6.7 on Minecraft 1.21.1 has been tested.
-- Cached portal images can lag 250–370 ms while the camera moves; they snap in once you stop.
+- Secondary images may lag or look softer. Their render targets use 35%, 50%, 75% or 100%
+  of each window dimension. They grow next frame and wait two seconds before shrinking.
 - The image cache is bypassed for the GUI portal view and for cross-portal views.
 - Every *live* portal still costs one full world render. With several open portals the frame
   rate drops roughly linearly in the number of live portals, not in the number of visible

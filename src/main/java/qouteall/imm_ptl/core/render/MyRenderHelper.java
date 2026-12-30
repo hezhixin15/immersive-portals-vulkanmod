@@ -155,11 +155,14 @@ public class MyRenderHelper {
         GlStateManager._colorMask(true, true, true, true);
         GlStateManager._enableDepthTest();
         GlStateManager._depthMask(true);
-        GlStateManager._viewport(0, 0, textureProvider.width, textureProvider.height);
+        // gl_FragCoord belongs to the destination, even when the sampled portal image
+        // was rendered at a smaller resolution.
+        RenderTarget destination = client.getMainRenderTarget();
+        GlStateManager._viewport(0, 0, destination.viewWidth, destination.viewHeight);
         
         DrawFbInAreaShader shader = drawFbInAreaShader;
         shader.setSampler("DiffuseSampler", textureProvider.getColorTextureId());
-        shader.loadWidthHeight(textureProvider.width, textureProvider.height);
+        shader.loadWidthHeight(destination.viewWidth, destination.viewHeight);
         
         if (shader.MODEL_VIEW_MATRIX != null) {
             shader.MODEL_VIEW_MATRIX.set(modelViewMatrix);

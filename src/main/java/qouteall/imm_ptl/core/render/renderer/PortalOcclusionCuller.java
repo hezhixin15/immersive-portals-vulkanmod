@@ -38,29 +38,40 @@ final class PortalOcclusionCuller {
     private PortalOcclusionCuller() {}
     
     static List<Portal> cull(List<Portal> portalsNearToFar, Vec3 cameraPos) {
-        if (portalsNearToFar.size() < 2 || TransformationManager.isIsometricView) {
+        if (portalsNearToFar.size() < 2 || portalsNearToFar.size() > PortalProjection.MAX_PORTALS
+            || TransformationManager.isIsometricView) {
             return portalsNearToFar;
         }
         
-        List<Portal> kept = new ArrayList<>(portalsNearToFar.size());
-        List<Occluder> occluders = new ArrayList<>(portalsNearToFar.size());
-        
-        int hiddenCount = 0;
-        for (Portal portal : portalsNearToFar) {
-            if (isHidden(portal, cameraPos, occluders)) {
-                hiddenCount++;
-                continue;
-            }
-            kept.add(portal);
-            if (canBeOccluder(portal)) {
-                Occluder occluder = Occluder.of(portal, cameraPos);
-                if (occluder != null) {
-                    occluders.add(occluder);
-                }
+        // Most groups of doors are side by side. First reject coplanar pairs with the
+        // plane test alone. Build the four frustum planes only for a plausible occlusion.
+        int hidden = 0;
+        for (int i = 0; i + 1 < portalsNearToFar.size(); i++) {
+            Portal portal = portalsNearToFar.get(i);
+            if ((hidden & (1 << i)) != 0 || !canBeOccluder(portal)) continue;
+            Vec3 normal = portal.getNormal();
+            Vec3 origin = portal.getOriginPos();
+            Occluder occluder = null;
+            for (int j = i + 1; j < portalsNearToFar.size(); j++) {
+                if ((hidden & (1 << j)) != 0) continue;
+                Portal target = portalsNearToFar.get(j);
+                AABB box = target.getThinBoundingBox();
+                double x = (normal.x > 0 ? box.maxX : box.minX) - origin.x;
+                double y = (normal.y > 0 ? box.maxY : box.minY) - origin.y;
+                double z = (normal.z > 0 ? box.maxZ : box.minZ) - origin.z;
+                if (x * normal.x + y * normal.y + z * normal.z > -DEPTH_MARGIN) continue;
+                if (occluder == null) occluder = Occluder.of(portal, cameraPos);
+                if (occluder.hides(target, cameraPos)) hidden |= 1 << j;
             }
         }
-        
-        if (hiddenCount != 0 && !loggedFirstCull) {
+        if (hidden == 0) return portalsNearToFar;
+        int hiddenCount = Integer.bitCount(hidden);
+        List<Portal> kept = new ArrayList<>(portalsNearToFar.size() - hiddenCount);
+        for (int i = 0; i < portalsNearToFar.size(); i++) {
+            if ((hidden & (1 << i)) == 0) kept.add(portalsNearToFar.get(i));
+        }
+
+        if (!loggedFirstCull) {
             loggedFirstCull = true;
             Helper.log(
                 "[IP-VK-CULL] " + hiddenCount + " of " + portalsNearToFar.size()
@@ -69,15 +80,6 @@ final class PortalOcclusionCuller {
         }
         
         return kept;
-    }
-    
-    private static boolean isHidden(Portal portal, Vec3 cameraPos, List<Occluder> occluders) {
-        for (int i = 0; i < occluders.size(); i++) {
-            if (occluders.get(i).hides(portal, cameraPos)) {
-                return true;
-            }
-        }
-        return false;
     }
     
     private static boolean canBeOccluder(Portal portal) {

@@ -5,9 +5,8 @@ Unofficial fork of [Immersive Portals](https://github.com/iPortalTeam/ImmersiveP
 context. Maintained by [hezhixin15](https://github.com/hezhixin15).
 
 The mod id stays `immersive_portals` on purpose: this jar replaces the upstream
-one and keeps existing worlds, configs and dependents working. Only the
-non-OpenGL rendering path is changed; the OpenGL path is intended to behave as
-upstream.
+one and keeps existing worlds, configs and dependents working. The Vulkan
+cache and projection kernel are backend-specific. Shared portal selection, remote ticks and render buffer handling also changed.
 
 ## What changed
 
@@ -25,9 +24,9 @@ upstream.
 - **Indirect draw**: the per-frame parameter buffer is reset once per renderer
   per Vulkan frame, so each portal pass appends at its own offset; this avoids
   a later pass overwriting parameters of a command already recorded.
-- **Performance**: per-portal off-screen image cache with a budget of two live
-  world renders per frame, and conservative portal-behind-portal occlusion
-  culling (a portal fully inside a nearer portal's opening is skipped).
+- **Performance**: per-portal off-screen image cache with a soft budget of two live
+  world renders per frame, adaptive secondary targets, optional Rust projection,
+  and conservative portal-behind-portal occlusion culling (a portal fully inside a nearer portal's opening is skipped).
 - **Water fix**: each terrain layer inside a portal re-binds the portal target
   at layer start, re-asserting the viewport the pass started with.
 - **Diagnostics removed**: the temporary terrain probe and diagnostic classes
@@ -48,6 +47,17 @@ src/main/java/qouteall/imm_ptl/core/compat/vulkanmod_compatibility/VulkanTerrain
 src/main/java/qouteall/imm_ptl/core/render/ObliqueFrontClipping.java
 src/main/java/qouteall/imm_ptl/core/render/renderer/PortalOcclusionCuller.java
 src/main/java/qouteall/imm_ptl/core/render/renderer/PortalRenderCache.java
+src/main/java/qouteall/imm_ptl/core/render/renderer/PortalProjection.java
+src/main/java/qouteall/imm_ptl/core/render/renderer/PortalRefresh.java
+src/main/java/qouteall/imm_ptl/core/render/renderer/PortalTargetScale.java
+src/main/java/qouteall/imm_ptl/core/render/renderer/RustPortalMath.java
+src/main/java/qouteall/imm_ptl/core/render/renderer/RustPortalMathBinary.java
+native/build-portal-math.ps1
+src/main/native/portal_math.c
+src/main/native/portal_math.rs
+src/main/resources/qouteall/imm_ptl/native/ip-portal-math.dll
+src/test/java/qouteall/imm_ptl/core/render/renderer/PortalRefreshTest.java
+src/test/java/qouteall/imm_ptl/core/render/renderer/RustPortalMathTest.java
 src/main/java/qouteall/imm_ptl/peripheral/mixin/common/nether_portal/MixinNetherPortalBlock_CVB.java
 ```
 
@@ -66,6 +76,7 @@ src/main/java/qouteall/imm_ptl/core/platform_specific/IPConfig.java
 src/main/java/qouteall/imm_ptl/core/render/CrossPortalViewRendering.java
 src/main/java/qouteall/imm_ptl/core/render/MyGameRenderer.java
 src/main/java/qouteall/imm_ptl/core/render/MyRenderHelper.java
+src/main/java/qouteall/imm_ptl/core/render/SecondaryFrameBuffer.java
 src/main/java/qouteall/imm_ptl/core/render/renderer/PortalRenderer.java
 src/main/java/qouteall/imm_ptl/core/render/renderer/RendererUsingFrameBuffer.java
 src/main/resources/imm_ptl_compat.mixins.json

@@ -51,7 +51,6 @@ import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
-import java.util.stream.Collectors;
 
 @SuppressWarnings("resource")
 @Environment(EnvType.CLIENT)
@@ -113,18 +112,45 @@ public class ClientWorldLoader {
     
     public static void tick() {
         if (IPCGlobal.isClientRemoteTickingEnabled) {
+            // This list depends only on the player's current world. Building it once instead of
+            // once per remote dimension avoids repeated entity scans and temporary stream lists.
+            List<Portal> nearbyPortals = CLIENT.player == null || CLIENT.level == null
+                ? List.of()
+                : CHelper.getClientNearbyPortals(10).toList();
+            if (!nearbyPortals.isEmpty() && dimIdToDimTypeId != null && VulkanTerrainBridge.isReady()) {
+                // Creating the secondary ClientLevel also creates its Vulkan terrain context. Do it
+                // during the client tick, before the first portal frame, so the first look-through
+                // does not pay the renderer construction and chunk-state wiring cost.
+                ResourceKey<Level> currentDimension = CLIENT.level.dimension();
+                for (Portal portal : nearbyPortals) {
+                    ResourceKey<Level> destination = portal.getDestDim();
+                    if (destination != null && destination != currentDimension
+                        && !CLIENT_WORLD_MAP.containsKey(destination)
+                        && dimIdToDimTypeId.containsKey(destination)
+                        && portal.isVisible() && portal.isPortalValid()
+                    ) {
+                        // Warm at most one missing dimension per tick.
+                        getWorld(destination);
+                        break;
+                    }
+                }
+            }
             isClientRemoteTicking = true;
-            CLIENT_WORLD_MAP.values().forEach(world -> {
-                if (CLIENT.level != world) {
-                    tickRemoteWorld(world);
+            try {
+                for (ClientLevel world : CLIENT_WORLD_MAP.values()) {
+                    if (CLIENT.level != world) {
+                        tickRemoteWorld(world, nearbyPortals);
+                    }
                 }
-            });
-            WORLD_RENDERER_MAP.values().forEach(worldRenderer -> {
-                if (worldRenderer != CLIENT.levelRenderer) {
-                    worldRenderer.tick();
+                for (LevelRenderer worldRenderer : WORLD_RENDERER_MAP.values()) {
+                    if (worldRenderer != CLIENT.levelRenderer) {
+                        worldRenderer.tick();
+                    }
                 }
-            });
-            isClientRemoteTicking = false;
+            }
+            finally {
+                isClientRemoteTicking = false;
+            }
         }
         
         boolean lightmapTextureConflict = false;
@@ -154,9 +180,7 @@ public class ClientWorldLoader {
         RENDER_HELPER_MAP.clear();
     }
     
-    private static void tickRemoteWorld(ClientLevel newWorld) {
-        List<Portal> nearbyPortals = CHelper.getClientNearbyPortals(10).collect(Collectors.toList());
-        
+    private static void tickRemoteWorld(ClientLevel newWorld, List<Portal> nearbyPortals) {
         withSwitchedWorld(newWorld, () -> {
             try {
                 newWorld.tickEntities();
@@ -181,9 +205,10 @@ public class ClientWorldLoader {
     private static void tickRemoteWorldRandomTicksClient(
         ClientLevel newWorld, List<Portal> nearbyPortals
     ) {
-        nearbyPortals.stream().filter(
-            portal -> portal.getDestDim() == newWorld.dimension()
-        ).findFirst().ifPresent(portal -> {
+        for (Portal portal : nearbyPortals) {
+            if (portal.getDestDim() != newWorld.dimension()) {
+                continue;
+            }
             assert CLIENT.player != null;
             Vec3 playerPos = CLIENT.player.position();
             Vec3 center = portal.transformPoint(playerPos);
@@ -192,18 +217,20 @@ public class ClientWorldLoader {
             Vec3 oldCameraPos = camera.getPosition();
             
             ((IECamera) camera).portal_setPos(center);
-            
-            if (newWorld.getGameTime() % 2 == 0) {
-                // it costs some CPU time
-                newWorld.animateTick(
-                    (int) center.x, (int) center.y, (int) center.z
-                );
+            try {
+                if (newWorld.getGameTime() % 2 == 0) {
+                    // it costs some CPU time
+                    newWorld.animateTick(
+                        (int) center.x, (int) center.y, (int) center.z
+                    );
+                }
+                CLIENT.particleEngine.tick();
             }
-            
-            CLIENT.particleEngine.tick();
-            
-            ((IECamera) camera).portal_setPos(oldCameraPos);
-        });
+            finally {
+                ((IECamera) camera).portal_setPos(oldCameraPos);
+            }
+            break;
+        }
         
         
     }
