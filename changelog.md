@@ -1,3 +1,10 @@
+## 6.0.7
+
+- Skip ordinary portals completely outside the screen edges using independent screen-space checks.
+- Reuse cached portal images for stable views while still compositing all visible openings every frame, and immediately refresh the largest view on camera movement.
+- Retain the previous dimension's foreground chunk builder pool for up to three seconds to speed up quick returns through portals.
+- Skip the four-page welcome screen at startup.
+
 ## 6.0.6-vulkan.1 (unofficial VulkanMod fork)
 
 Based on upstream 6.0.6. Changes in this fork:
