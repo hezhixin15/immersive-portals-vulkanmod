@@ -52,11 +52,16 @@ Sodium / Iris / OptiFine are **not** supported and must not be installed alongsi
   view instead of being skipped.
 - **Indirect draw support** — draw parameters are appended per portal pass instead of being
   forced onto the direct path.
-- **Per-portal image cache** — a single portal renders live at full size. With two to four
-  visible portals the largest updates every frame. Small secondary views covering up to 12.5%
-  of the screen target 60 Hz when stationary. Moving views prioritize the oldest image.
+- **Per-portal image cache** — a single portal uses a full-size target. With up to four
+  visible portals, camera movement refreshes the largest immediately. When the camera and
+  projection are stationary, the primary and larger views may reuse an image for about 4.2 ms.
+  Secondary views covering up to 12.5% of the screen use a 16.7 ms interval.
+  All visible openings are composited every frame.
   New, changed or invalid views and images aged 100 ms can exceed the two-pass budget.
   More than four portals use the shared full-size target and all render live.
+- **Visibility and travel** — ordinary portals completely outside the screen edges are skipped.
+  The previous dimension keeps its foreground chunk builders for up to three seconds to speed
+  up quick returns. This temporarily uses extra threads and memory.
 - **Optional native projection** — the bundled Windows x64 Rust 1.101.0 kernel handles
   batches of three or four portals. JOML handles two portals, FMA and fallback.
   Use `-Dimm_ptl.disableRust=true` to disable native loading. To rebuild the DLL and digest,

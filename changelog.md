@@ -11,8 +11,11 @@ Based on upstream 6.0.6. Changes in this fork:
 - Translucent layers are re-sorted per portal view, and the in-portal water/translucent layer
   is no longer mirrored (VulkanMod encodes the Y flip in the viewport height sign).
 - Indirect draw is kept across portal passes instead of falling back to the direct path.
-- The Vulkan cache keeps the largest opening live and rotates secondary views by age.
-  Small stationary secondary views target 60 Hz. Invalid or stale images override the
+- The client now skips the four-page introduction on startup.
+- The Vulkan renderer checks screen edges independently of VulkanMod's terrain frustum.
+  Quick returns can reuse the previous dimension's chunk builder pool for three seconds.
+- Camera movement immediately refreshes the largest opening. Stationary views target 240 Hz
+  or 60 Hz for small secondary views. Invalid or stale images override the
   two-pass budget. Secondary targets scale with projected area and delay shrinking for
   two seconds to avoid repeated framebuffer allocation during round trips.
 - A portal completely hidden behind a nearer portal is skipped instead of costing a full

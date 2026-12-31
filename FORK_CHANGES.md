@@ -26,7 +26,11 @@ cache and projection kernel are backend-specific. Shared portal selection, remot
   a later pass overwriting parameters of a command already recorded.
 - **Performance**: per-portal off-screen image cache with a soft budget of two live
   world renders per frame, adaptive secondary targets, optional Rust projection,
-  and conservative portal-behind-portal occlusion culling (a portal fully inside a nearer portal's opening is skipped).
+  screen-edge tests and conservative portal-behind-portal occlusion culling.
+  Stationary primary views reuse images for about 4.2 ms. Rapid return trips can reuse
+  the previous foreground builder pool for three seconds. Cache statistics are opt-in
+  with `-Dimm_ptl.cacheStats=true`.
+- **Startup**: the client no longer registers the introductory pages on first launch.
 - **Water fix**: each terrain layer inside a portal re-binds the portal target
   at layer start, re-asserting the viewport the pass started with.
 - **Diagnostics removed**: the temporary terrain probe and diagnostic classes
@@ -46,6 +50,7 @@ src/main/java/qouteall/imm_ptl/core/compat/vulkanmod_compatibility/VulkanModAcce
 src/main/java/qouteall/imm_ptl/core/compat/vulkanmod_compatibility/VulkanTerrainBridge.java
 src/main/java/qouteall/imm_ptl/core/render/ObliqueFrontClipping.java
 src/main/java/qouteall/imm_ptl/core/render/renderer/PortalOcclusionCuller.java
+src/main/java/qouteall/imm_ptl/core/render/renderer/PortalFrustum.java
 src/main/java/qouteall/imm_ptl/core/render/renderer/PortalRenderCache.java
 src/main/java/qouteall/imm_ptl/core/render/renderer/PortalProjection.java
 src/main/java/qouteall/imm_ptl/core/render/renderer/PortalRefresh.java
