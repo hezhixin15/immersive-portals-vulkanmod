@@ -55,7 +55,7 @@ public class VulkanTerrainBridge {
          * which must not be freed while the window still shows it.
          */
         final boolean ownedByThisMod;
-        /** How many dimensions share this renderer's meshing threads. */
+        /** Last thread count requested for this dispatcher, with zero meaning auto. */
         int builderThreads = -1;
         
         Context(
@@ -92,6 +92,11 @@ public class VulkanTerrainBridge {
     
     /** Meshing threads a dimension that is only ever looked at through a portal gets. */
     private static final int BACKGROUND_BUILDER_THREADS = 1;
+    // TaskDispatcher.createThreads joins all workers, frees their native buffers and starts over.
+    // Keep only the most recent foreground pool warm during a short return trip.
+    private static final long RETURN_WINDOW_NANOS = 3_000_000_000L;
+    private static Context previousForeground;
+    private static long leftForegroundAt;
     
     private VulkanTerrainBridge() {}
     
@@ -165,6 +170,9 @@ public class VulkanTerrainBridge {
         }
         Context current = getForeground();
         if (current != null && current.level == level) {
+            if (previousForeground != null && System.nanoTime() - leftForegroundAt >= RETURN_WINDOW_NANOS) {
+                retirePreviousPool(current);
+            }
             return;
         }
         setForeground(level.dimension(), level);
@@ -181,11 +189,19 @@ public class VulkanTerrainBridge {
         Context demoted = foreground;
         foreground = context;
         bind(context);
-        // the world on screen is the one that needs the meshing pool the user asked for, while
-        // everything else is only ever seen through a portal
+        retirePreviousPool(context);
         applyBuilderThreads(context, VulkanModAccess.getConfiguredBuilderThreads());
         if (demoted != null && demoted != context) {
-            applyBuilderThreads(demoted, BACKGROUND_BUILDER_THREADS);
+            previousForeground = demoted;
+            leftForegroundAt = System.nanoTime();
+        }
+    }
+
+    private static void retirePreviousPool(Context active) {
+        Context previous = previousForeground;
+        previousForeground = null;
+        if (previous != null && previous != active && contexts.get(previous.dimension) == previous) {
+            applyBuilderThreads(previous, BACKGROUND_BUILDER_THREADS);
         }
     }
     
@@ -535,6 +551,7 @@ public class VulkanTerrainBridge {
         if (context == null) {
             return;
         }
+        if (previousForeground == context) previousForeground = null;
         if (context == foreground) {
             foreground = null;
         }
@@ -569,6 +586,7 @@ public class VulkanTerrainBridge {
         }
         contexts.clear();
         foreground = null;
+        previousForeground = null;
     }
     
     /**
@@ -602,6 +620,7 @@ public class VulkanTerrainBridge {
     // ---- internals -------------------------------------------------------
     
     private static void release(Context context) {
+        if (previousForeground == context) previousForeground = null;
         if (foreground == context) {
             foreground = null;
         }
@@ -823,6 +842,8 @@ public class VulkanTerrainBridge {
         ) {
             Context context =
                 new Context(level.dimension(), level, worldRenderer, taskDispatcher, false);
+            // VulkanMod already created these workers in WorldRenderer.allChanged.
+            context.builderThreads = VulkanModAccess.getConfiguredBuilderThreads();
             contexts.put(level.dimension(), context);
             foreground = context;
             Helper.log(

@@ -45,6 +45,7 @@ public class PortalRenderCache {
     private static final long MAX_AGE_NANOS = 100_000_000L;
 
     private static final int STATS_SAMPLES = 200;
+    private static final boolean LOG_STATS = Boolean.getBoolean("imm_ptl.cacheStats");
     
     // cross-portal view and GUI portal view render a world that is not the one this cache belongs
     // to, with its own camera; they keep using the old single-target behaviour
@@ -122,6 +123,7 @@ public class PortalRenderCache {
     private final Matrix4f lastMvp = new Matrix4f();
     private Vec3 lastCamera;
     private long viewSerial;
+    private long planTime;
     private final PortalProjection projection = new PortalProjection();
     private final long[] ageScratch = new long[MAX_SLOTS];
     private final double[] boundsScratch = new double[MAX_SLOTS * 6];
@@ -221,11 +223,6 @@ public class PortalRenderCache {
         if (visible == 0) {
             return List.of();
         }
-        if (visible == 1) {
-            // A single opening always renders live. It might previously have used a small slot.
-            invalidateSlot(slots[0]);
-            return planAllLive(renderPortals, slots[0], skipped);
-        }
         if (visible > MAX_SLOTS) {
             // the pool cannot hold every portal, so there is no image to paste: play safe and use
             // the pre-cache single-target path for this frame
@@ -242,6 +239,31 @@ public class PortalRenderCache {
             lastCamera = cameraPos;
             lastMvp.set(mvp);
             viewSerial++;
+        }
+        // Measure from pass start, so the cost of drawing does not throttle a slow client.
+        long now = planTime = System.nanoTime();
+        if (visible == 1) {
+            // The only opening always gets the full-size attachment, even when it previously
+            // occupied a small secondary slot. It needs no projection, sorting or arbitration.
+            Portal portal = renderPortals.get(0);
+            Slot slot = slots[0];
+            if (slotPortal(slot) != portal) {
+                for (int i = 1; i < slotCount; i++) {
+                    if (slotPortal(slots[i]) == portal) invalidateSlot(slots[i]);
+                }
+                slot.portalRef = new WeakReference<>(portal);
+                slot.hasImage = false;
+            }
+            int hash = computeStateHash(portal);
+            boolean live = needsRefresh(slot, hash, now)
+                || PortalRefresh.priority(now - slot.lastLiveNanos, slot.lastView != viewSerial, true, 1) >= 0;
+            slot.lastSeenFrame = frameSerial;
+            Plan plan = planScratch.get(0);
+            plan.set(portal, slot.framebuffer.fb, live, slot, hash, false);
+            planOutput.clear();
+            planOutput.add(plan);
+            recordStats(portals.size(), skipped, live ? 1 : 0, live ? 0 : 1);
+            return planOutput;
         }
         computeScreenAreas(renderPortals, mvp, width, height, cameraPos, visible);
         
@@ -292,7 +314,6 @@ public class PortalRenderCache {
             slot.lastSeenFrame = frameSerial;
         }
         
-        long now = System.nanoTime();
         long fullScreenArea = (long) width * height;
         boolean[] live = liveScratch;
         int[] hashes = hashScratch;
@@ -307,12 +328,11 @@ public class PortalRenderCache {
             needsTarget |= slot.framebuffer.fb == null;
             hashes[i] = computeStateHash(renderPortals.get(i));
             long age = now - slot.lastLiveNanos;
-            // Never reuse an image from before an interruption, e.g. single-portal mode.
-            live[i] = !slot.hasImage || slot.stateHash != hashes[i] || age >= MAX_AGE_NANOS
-                || slot.lastSeenFrame != frameSerial - 1 || areaScratch[i] >= fullScreenArea * 0.5f;
+            boolean moved = slot.lastView != viewSerial;
+            live[i] = needsRefresh(slot, hashes[i], now) || (moved && fraction >= 0.5f);
             slot.lastSeenFrame = frameSerial;
             ageScratch[i] = PortalRefresh.priority(
-                age, slot.lastView != viewSerial, fraction
+                age, moved, i == byArea[0], fraction
             );
         }
 
@@ -345,6 +365,11 @@ public class PortalRenderCache {
         return plans;
     }
     
+    private boolean needsRefresh(Slot slot, int hash, long now) {
+        return !slot.hasImage || slot.stateHash != hash || slot.lastSeenFrame != frameSerial - 1
+            || now - slot.lastLiveNanos >= MAX_AGE_NANOS;
+    }
+
     private List<Plan> planAllLive(List<Portal> portals, Slot slot, int skipped) {
         if (slot.framebuffer.fb == null) {
             return List.of();
@@ -394,7 +419,7 @@ public class PortalRenderCache {
         }
         plan.slot.hasImage = true;
         plan.slot.stateHash = plan.stateHash;
-        plan.slot.lastLiveNanos = System.nanoTime();
+        plan.slot.lastLiveNanos = planTime;
         plan.slot.lastView = viewSerial;
         plan.slot.lastSeenFrame = frameSerial;
     }
@@ -503,7 +528,7 @@ public class PortalRenderCache {
     }
 
     private void recordStats(int requested, int skipped, int live, int cached) {
-        if (!enabled) {
+        if (!LOG_STATS || !enabled) {
             return;
         }
         statsSamples++;

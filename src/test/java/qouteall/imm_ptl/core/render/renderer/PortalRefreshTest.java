@@ -27,14 +27,23 @@ class PortalRefreshTest {
     }
 
     @Test
-    void stationarySmallViewsWaitButMotionAndLargeViewsDoNot() {
-        assertEquals(-1, PortalRefresh.priority(1_000_000, false, .01f));
-        assertEquals(17_000_000, PortalRefresh.priority(17_000_000, false, .01f));
-        assertEquals(1, PortalRefresh.priority(1, true, .01f));
-        assertEquals(1, PortalRefresh.priority(1, false, .25f));
+    void stationaryPrimaryWaitsAtMostOneHighRefreshInterval() {
+        assertEquals(-1, PortalRefresh.priority(4_000_000, false, true, .01f));
+        assertEquals(4_200_000, PortalRefresh.priority(4_200_000, false, true, .01f));
+        assertEquals(4_200_000, PortalRefresh.priority(4_200_000, false, false, .25f));
+        assertEquals(-1, PortalRefresh.priority(4_200_000, false, false, .01f));
+        assertEquals(17_000_000, PortalRefresh.priority(17_000_000, false, false, .01f));
+        assertEquals(1, PortalRefresh.priority(1, true, true, .01f));
+        assertEquals(1, PortalRefresh.priority(1, true, false, .01f));
+    }
+
+    @Test
+    void noPassWhenAllFreshButInvalidAndDueSecondaryStillUpdate() {
         boolean[] live = new boolean[4];
-        assertEquals(1, PortalRefresh.select(live, new long[]{-1,-1,-1,-1}, 3, 1, 2));
-        assertArrayEquals(new boolean[]{false,true,false,false}, live);
+        assertEquals(0, PortalRefresh.select(live, new long[]{-1,-1,-1,-1}, 3, 1, 2));
+        live[2] = true;
+        assertEquals(2, PortalRefresh.select(live, new long[]{10,-1,-1,-1}, 3, 1, 2));
+        assertArrayEquals(new boolean[]{true,false,true,false}, live);
     }
 
     @Test

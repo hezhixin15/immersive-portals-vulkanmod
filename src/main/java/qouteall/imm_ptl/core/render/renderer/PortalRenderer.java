@@ -60,6 +60,7 @@ public abstract class PortalRenderer {
         );
     
     public static final Minecraft client = Minecraft.getInstance();
+    private final PortalFrustum portalFrustum = new PortalFrustum();
     
     public abstract void onBeforeTranslucentRendering(Matrix4f modelView);
     
@@ -95,7 +96,16 @@ public abstract class PortalRenderer {
         if (renderables.isEmpty()) return renderables;
 
         Frustum frustum = null;
-        if (IPCGlobal.earlyFrustumCullingPortal) {
+        // VulkanMod 0.6.7 cancels vanilla calculateFrustum and fills its own terrain frustum.
+        // Vanilla isVisible() then tests uninitialised planes and accepts off-screen portals.
+        Vec3 screenCamera = null;
+        if (IPCGlobal.earlyFrustumCullingPortal && RenderBackendCompat.IS_NON_GL_RENDERER) {
+            if (!TransformationManager.isIsometricView) {
+                portalFrustum.prepare(RenderSystem.getProjectionMatrix(), modelView);
+                screenCamera = CHelper.getCurrentCameraPos();
+            }
+        }
+        else if (IPCGlobal.earlyFrustumCullingPortal) {
             frustum = new Frustum(
                 modelView,
                 RenderSystem.getProjectionMatrix()
@@ -114,7 +124,9 @@ public abstract class PortalRenderer {
         for (int i = 0; i < renderables.size(); i++) {
             Portal portal = renderables.get(i);
             if (!shouldSkipRenderingPortal(portal, frustum, cameraPos, renderingPortal,
-                outerPortal, renderRange, renderingPredicate)) {
+                outerPortal, renderRange, renderingPredicate)
+                && (screenCamera == null || portal.getIsGlobal()
+                    || portalFrustum.visible(portal.getThinBoundingBox(), screenCamera))) {
                 renderables.set(kept++, portal);
             }
         }
